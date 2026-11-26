@@ -48,7 +48,7 @@ local TILES = {
   { id = "user",   label = "Usuário", color = 0xFF2D55, mark = "U" },
   { id = "about",  label = "Sobre",   color = 0x5856D6, mark = "?" },
 }
-local TITLES = { grid = "Preferências" }
+local TITLES = { grid = "Preferências", update = "Atualizar" }
 for _, t in ipairs(TILES) do TITLES[t.id] = t.label end
 
 -- Ícone 6x2 com sombra embaixo e a marca no centro
@@ -178,6 +178,124 @@ local function drawWall(b, g, top, ctx)
   end
 end
 
+-- Atualização do sistema -------------------------------------------------
+local UPDATE_URL  = "https://raw.githubusercontent.com/pmiguel10766-stack/Plasma_OS/refs/heads/main/PlasmaOS_atualizar.lua"
+local UPDATE_PATH = "/PlasmaOS/atualizar.lua"
+local TIMEOUT     = 20
+
+local function getInternet()
+  local addr = component.list("internet")()
+  if not addr then return nil end
+  return component.proxy(addr)
+end
+
+-- Baixa um arquivo inteiro. Devolve o conteúdo ou nil + motivo.
+local function httpGet(inet, url)
+  local okReq, h, err = pcall(inet.request, url)
+  if not okReq then return nil, h end
+  if not h then return nil, err end
+  local deadline = computer.uptime() + TIMEOUT
+  while not h.finishConnect() do
+    if computer.uptime() > deadline then
+      h.close()
+      return nil, "tempo esgotado"
+    end
+    computer.pullSignal(0.1)
+  end
+  local parts = {}
+  while true do
+    local chunk, reason = h.read(math.huge)
+    if chunk then
+      parts[#parts + 1] = chunk
+    else
+      h.close()
+      if reason then return nil, reason end
+      return table.concat(parts)
+    end
+  end
+end
+
+-- Primeiro clique: baixa e confere. Segundo clique: instala.
+local function fetchUpdate(u, ctx)
+  u.status = "Baixando atualização..."
+  local inet = getInternet()
+  if not inet then
+    u.status = "Sem placa de rede (internet card)."
+    return
+  end
+  local body, err = httpGet(inet, UPDATE_URL)
+  if not body or body == "" then
+    u.status = "Falha ao baixar: " .. tostring(err or "arquivo vazio")
+    return
+  end
+  local fn, serr = load(body, "=atualizar", "t")
+  if not fn then
+    u.status = "Arquivo inválido: " .. tostring(serr)
+    return
+  end
+  if ctx and ctx.fs then
+    local h = ctx.fs.open(UPDATE_PATH, "w")
+    if h then
+      ctx.fs.write(h, body)
+      ctx.fs.close(h)
+    end
+  end
+  u.body = body
+  u.ready = true
+  u.status = "Pronta (" .. #body .. " bytes). Clique de novo em Instalar."
+end
+
+local function runUpdate(u, ctx)
+  local fn, serr = load(u.body, "=atualizar", "t")
+  if not fn then
+    u.status = "Erro: " .. tostring(serr)
+    u.ready = false
+    return
+  end
+  local ok, err = pcall(fn, ctx)
+  u.ready = false
+  if ok then
+    u.status = "Atualização concluída. Reinicie o Plasma para aplicar."
+    if ctx and ctx.notify then ctx.notify("Sistema atualizado. Reinicie o Plasma.", 6) end
+  else
+    u.status = "Erro na atualização: " .. tostring(err)
+  end
+end
+
+local UPD_BTN = { x = 3, y = 7, w = 16 }   -- botão Verificar/Instalar, relativo ao corpo
+
+local function drawUpdate(win, b, g, ctx)
+  local u = win.upd or { status = "", ready = false }
+  win.upd = u
+  local x0 = b.x + 3
+  local function row(y, k, v)
+    g.text(x0, y, k, 0x1D1D1F, 0xFFFFFF)
+    g.text(x0 + 16, y, g.clip(v, b.w - 20), 0x86868B, 0xFFFFFF)
+  end
+  row(b.y + 2, "Versão atual", ctx.version or "-")
+  row(b.y + 3, "Origem", "GitHub do Plasma OS")
+  row(b.y + 4, "Arquivo", "PlasmaOS_atualizar.lua")
+
+  local bx, by = b.x + UPD_BTN.x, b.y + UPD_BTN.y
+  local label = u.ready and "Instalar" or "Verificar"
+  local bg = u.ready and 0x34C759 or 0x0A84FF
+  g.fill(bx, by, UPD_BTN.w, 1, bg)
+  g.text(bx + math.floor((UPD_BTN.w - #label) / 2), by, label, 0xFFFFFF, bg)
+
+  if u.status ~= "" then
+    g.text(x0, by + 2, g.clip(u.status, b.w - 6), 0x86868B, 0xFFFFFF)
+  end
+end
+
+local function touchUpdate(win, b, x, y, ctx)
+  local u = win.upd or { status = "", ready = false }
+  win.upd = u
+  local bx, by = b.x + UPD_BTN.x, b.y + UPD_BTN.y
+  if y == by and x >= bx and x < bx + UPD_BTN.w then
+    if u.ready then runUpdate(u, ctx) else fetchUpdate(u, ctx) end
+  end
+end
+
 return {
   name = "Ajustes", letter = "A", color = 0x7F8C8D,
 
@@ -199,6 +317,8 @@ return {
       title, INK, TRACK)
 
     if view == "grid" then
+      g.fill(b.x + b.w - 11, b.y, 10, 1, 0x0A84FF)
+      g.text(b.x + b.w - 10, b.y, "Atualizar", 0xFFFFFF, 0x0A84FF)
       drawGrid(b, g, top)
     elseif view == "info" then
       drawInfo(b, g, top, ctx)
@@ -210,6 +330,8 @@ return {
       drawUser(b, g, top, ctx)
     elseif view == "about" then
       drawAbout(b, g, top, ctx)
+    elseif view == "update" then
+      drawUpdate(win, b, g, ctx)
     elseif view == "wall" then
       drawWall(b, g, top, ctx)
     end
@@ -221,6 +343,12 @@ return {
     -- barra de ferramentas: "‹ Preferências" volta à grade
     if y == b.y then
       if view ~= "grid" and x < b.x + 16 then win.view = "grid" end
+      if view == "grid" and x >= b.x + b.w - 11 then win.view = "update" end
+      return
+    end
+
+    if view == "update" then
+      touchUpdate(win, b, x, y, ctx)
       return
     end
 
